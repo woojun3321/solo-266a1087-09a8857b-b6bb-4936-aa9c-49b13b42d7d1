@@ -39,6 +39,12 @@
   let bounds = { minX: 0, minY: 0, maxX: 1, maxY: 1 };
   let dragging = null;
 
+  // Candidate cells are fetched per box, only when its inspector is opened.
+  // Responses are keyed by the saved-grid fingerprint and by selection, so a
+  // late answer for a previous box or a previous grid never repaints.
+  const candidateCache = new Map(); // "<fingerprint>:<box id>" -> candidates
+  const candidateInflight = new Set();
+
   // ---------------------------------------------------------------- helpers
   function el(name, attrs) {
     const node = document.createElementNS(SVG_NS, name);
@@ -320,12 +326,55 @@
     return state.boxes.find(function (box) { return box.box_id === selectedId; });
   }
 
+  function candidatesFor(box) {
+    if (!state.grid_fingerprint) return null;
+    return candidateCache.get(state.grid_fingerprint + ":" + box.box_id) || null;
+  }
+
+  // Drop cached candidates for a grid that no longer exists.  When the saved
+  // lines change, every cell key changes with them, so all entries are stale.
+  function pruneCandidateCache() {
+    const prefix = state.grid_fingerprint + ":";
+    candidateCache.forEach(function (_value, key) {
+      if (key.indexOf(prefix) !== 0) candidateCache.delete(key);
+    });
+  }
+
+  function fetchCandidates(box) {
+    const fingerprint = state.grid_fingerprint;
+    const cacheKey = fingerprint + ":" + box.box_id;
+    if (!fingerprint || candidateCache.has(cacheKey) || candidateInflight.has(cacheKey)) {
+      return;
+    }
+    candidateInflight.add(cacheKey);
+    request("/api/jobs/" + jobId + "/boxes/" + box.box_id + "/candidates")
+      .then(function (data) {
+        if (data.grid_fingerprint !== state.grid_fingerprint) return;
+        candidateCache.set(cacheKey, data.candidates || []);
+        // Repaint only if the answer still belongs to the visible selection.
+        if (selectedId === box.box_id) renderInspector();
+      })
+      .catch(function (error) {
+        // A failed detail fetch must not be retried in a tight loop; the
+        // operator can simply reselect the box to try again.
+        if (selectedId === box.box_id) {
+          const loading = document.getElementById("candidates-loading");
+          if (loading) loading.textContent = "载入格子失败：" + (error.message || error);
+        }
+      })
+      .then(function () { candidateInflight.delete(cacheKey); });
+  }
+
   function renderInspector() {
     const box = selectedBox();
     if (!box) {
       inspector.innerHTML = '<p class="muted">点击一个文字框查看详情。</p>';
       return;
     }
+    // Remember what the operator had picked so a repaint caused by an
+    // unrelated event cannot silently reset the dropdown.
+    const previousSelect = document.getElementById("target-cell");
+    const previousChoice = previousSelect ? previousSelect.value : null;
     const color = STATUS_COLORS[box.status] || "#333";
     const parts = [
       "<h3>框 " + escapeHtml(box.box_ref || box.box_id) + "</h3>",
@@ -351,11 +400,17 @@
 
     const actionable = box.status === "pending" || box.status === "stale";
     if (actionable) {
+      const candidates = candidatesFor(box);
       parts.push('<div class="ops">');
-      if (box.candidates.length) {
+      if (!state.grid_valid) {
+        parts.push('<p class="muted" style="margin:0">格线无效，暂不能选择格子。</p>');
+      } else if (candidates === null) {
+        parts.push('<p class="muted" id="candidates-loading" style="margin:0">正在载入重叠格子…</p>');
+      } else if (candidates.length) {
         parts.push('<div class="op"><select id="target-cell">');
-        box.candidates.forEach(function (candidate) {
-          parts.push('<option value="' + escapeHtml(candidate.key) + '">第 ' +
+        candidates.forEach(function (candidate) {
+          const selected = candidate.key === previousChoice ? " selected" : "";
+          parts.push('<option value="' + escapeHtml(candidate.key) + '"' + selected + ">第 " +
             (candidate.row + 1) + " 行 · " +
             escapeHtml(COLUMN_LABELS[candidate.column] || "") +
             "（重叠 " + Math.round(candidate.ratio * 100) + "%）</option>");
@@ -380,10 +435,12 @@
     const assign = document.getElementById("assign-cell");
     if (assign) {
       assign.addEventListener("click", function () {
+        const select = document.getElementById("target-cell");
+        if (!select) return;
         sendDecision({
           box_id: box.box_id,
           kind: "cell",
-          target_cell: document.getElementById("target-cell").value,
+          target_cell: select.value,
         });
       });
     }
@@ -400,6 +457,10 @@
           .then(applyState).catch(fail);
       });
     }
+
+    if (actionable && state.grid_valid && candidatesFor(box) === null) {
+      fetchCandidates(box);
+    }
   }
 
   function sendDecision(payload) {
@@ -413,6 +474,7 @@
   // ------------------------------------------------------------- state sync
   function applyState(next) {
     state = next;
+    pruneCandidateCache();
     draft = { h: next.horizontal.slice(), v: next.vertical.slice() };
     if (selectedId && !selectedBox()) selectedId = null;
     render();

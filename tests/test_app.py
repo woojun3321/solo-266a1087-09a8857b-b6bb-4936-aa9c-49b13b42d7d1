@@ -135,6 +135,132 @@ class LineTests(AppTestCase):
         self.assertEqual(item["status"], "assigned_manual")
 
 
+class CandidateDetailTests(AppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.job = self.upload_and_get_job()
+        self.set_lines(self.job, [0, 100, 200], [0, 100, 200, 300])
+        self.current = self.state(self.job)
+
+    def test_bulk_state_omits_cell_and_candidate_lists(self):
+        # The page payload must not grow with the number of cells on the page.
+        self.assertNotIn("cells", self.current)
+        for box in self.current["boxes"]:
+            self.assertNotIn("candidates", box)
+            self.assertNotIn("cells", box)
+            self.assertIn("candidate_count", box)
+        # Box 6 straddles the first vertical line: two candidate cells.
+        count = next(box["candidate_count"] for box in self.current["boxes"]
+                     if box["box_ref"] == "6")
+        self.assertEqual(count, 2)
+        # Box 7 is off the page: no candidate cell.
+        count = next(box["candidate_count"] for box in self.current["boxes"]
+                     if box["box_ref"] == "7")
+        self.assertEqual(count, 0)
+
+    def test_detail_lists_every_overlapping_cell(self):
+        box = self.box_id(self.current, "6")
+        response = self.client.get(
+            f"/api/jobs/{self.job}/boxes/{box}/candidates")
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        keys = [candidate["key"] for candidate in data["candidates"]]
+        expected = [candidate["key"] for item in self.current["boxes"]
+                    if item["box_id"] == box
+                    for candidate in self._layout_candidates(item)]
+        self.assertEqual(sorted(keys), sorted(expected))
+        self.assertEqual(data["grid_fingerprint"], self.current["grid_fingerprint"])
+
+    def _layout_candidates(self, item):
+        from pricing import layout
+        grid = layout.Grid(self.current["horizontal"], self.current["vertical"])
+        return layout.candidate_cells(
+            grid, {"x1": item["x1"], "y1": item["y1"],
+                   "x2": item["x2"], "y2": item["y2"]})
+
+    def test_detail_unknown_box_404(self):
+        response = self.client.get(f"/api/jobs/{self.job}/boxes/99999/candidates")
+        self.assertEqual(response.status_code, 404)
+
+    def test_detail_rejected_without_valid_lines(self):
+        # Simulate a legacy job stored without a usable 3-column grid.
+        from pricing import db
+        connection = db.connect(self.db_path)
+        try:
+            db.set_lines(connection, self.job, [], [])
+        finally:
+            connection.close()
+        box = self.box_id(self.current, "6")
+        response = self.client.get(
+            f"/api/jobs/{self.job}/boxes/{box}/candidates")
+        self.assertEqual(response.status_code, 409)
+
+    def test_fingerprint_changes_only_with_lines(self):
+        before = self.current["grid_fingerprint"]
+        box = self.box_id(self.current, "6")
+        target = self._layout_candidates(
+            next(item for item in self.current["boxes"] if item["box_id"] == box))[0]
+        self.client.post(f"/api/jobs/{self.job}/decisions",
+                         json={"box_id": box, "kind": "cell",
+                               "target_cell": target["key"]})
+        self.assertEqual(self.state(self.job)["grid_fingerprint"], before)
+        self.set_lines(self.job, [0, 100, 999], [0, 100, 200, 300])
+        self.assertNotEqual(self.state(self.job)["grid_fingerprint"], before)
+
+
+class PayloadScalingTests(AppTestCase):
+    """The bulk job payload must not embed every candidate cell.
+
+    Mirrors the production page (300 rows, 1864 boxes, 64 boxes spanning many
+    rows): before the fix every box carried its full candidate list, so a
+    single decision response was several megabytes.
+    """
+
+    def make_page(self):
+        lines = ["框号,文字,x1,y1,x2,y2"]
+        ref = 0
+        for row in range(300):
+            top = 50 + row * 30
+            for col in range(6):
+                ref += 1
+                x1 = 60 + (col // 2) * 300 + (col % 2) * 140
+                lines.append(f"{ref},文{row}-{col},{x1},{top + 2},{x1 + 120},{top + 22}")
+        for index in range(64):
+            ref += 1
+            x1 = 60 + (index % 3) * 300 + 10
+            lines.append(f"{ref},杂{index},{x1},53,{x1 + 100},9047")
+        return "\n".join(lines) + "\n"
+
+    def test_bulk_and_decision_payloads_ignore_candidate_total(self):
+        import json
+        response = self.upload(self.make_page())
+        job_id = int(response.headers["Location"].rstrip("/").split("/")[-1])
+        horizontal = [50.0 + index * 30.0 for index in range(301)]
+        self.assertEqual(self.set_lines(
+            job_id, horizontal, [40, 340, 640, 840]).status_code, 200)
+
+        state = self.state(job_id)
+        total_candidates = sum(box["candidate_count"] for box in state["boxes"])
+        self.assertGreater(total_candidates, 5000,
+                           "the page really does have many candidate cells")
+        bulk_bytes = len(json.dumps(state, ensure_ascii=False).encode("utf-8"))
+        self.assertLess(bulk_bytes, 1_200_000,
+                        "bulk state should only scale with the boxes")
+
+        pending = next(box for box in state["boxes"]
+                       if box["status"] in ("pending", "stale"))
+        detail = self.client.get(
+            f"/api/jobs/{job_id}/boxes/{pending['box_id']}/candidates").get_json()
+        self.assertEqual(len(detail["candidates"]), pending["candidate_count"])
+
+        decision = self.client.post(
+            f"/api/jobs/{job_id}/decisions",
+            json={"box_id": pending["box_id"], "kind": "exclude"})
+        self.assertEqual(decision.status_code, 200)
+        self.assertLess(len(decision.data), 1_200_000,
+                        "a single decision must not resend every candidate")
+
+
 class DecisionTests(AppTestCase):
     def setUp(self):
         super().setUp()

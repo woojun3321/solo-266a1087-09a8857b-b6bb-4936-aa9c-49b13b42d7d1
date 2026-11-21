@@ -65,14 +65,22 @@ function click(window, node) {
   {
     const before = await state(jobId);
     assert(before.status_counts.pending >= 1, "boxes start pending");
-    for (const box of before.boxes.filter((b) => b.status === "pending" || b.status === "stale")) {
+    const pendingBoxes = before.boxes.filter(
+      (b) => b.status === "pending" || b.status === "stale");
+    for (const box of pendingBoxes) {
+      let candidates = [];
+      if (box.candidate_count) {
+        const detail = await fetch(
+          `${base}/api/jobs/${jobId}/boxes/${box.box_id}/candidates`).then((r) => r.json());
+        candidates = detail.candidates;
+      }
       await fetch(`${base}/api/jobs/${jobId}/decisions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           box_id: box.box_id,
-          kind: box.candidates.length ? "cell" : "exclude",
-          target_cell: box.candidates.length ? box.candidates[0].key : undefined,
+          kind: candidates.length ? "cell" : "exclude",
+          target_cell: candidates.length ? candidates[0].key : undefined,
         }),
       });
     }

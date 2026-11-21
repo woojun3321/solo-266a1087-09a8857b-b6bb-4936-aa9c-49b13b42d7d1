@@ -6,6 +6,7 @@ isolation.  The web layer is a thin shell around these functions.
 
 from __future__ import annotations
 
+import hashlib
 import math
 
 EPS = 0.01
@@ -154,6 +155,18 @@ class Grid:
     def cell_key(self, row, col):
         return self.make_cell_key(*self.cell_rect(row, col))
 
+    @property
+    def fingerprint(self):
+        """Short stable digest of the ruling lines (one key per grid shape).
+
+        Grids with the same fingerprint produce exactly the same cell keys, so
+        a client may keep locally computed candidates across state reloads
+        until this value changes.
+        """
+        material = "|".join(["h"] + [fmt(value) for value in self.h] +
+                            ["v"] + [fmt(value) for value in self.v])
+        return hashlib.sha1(material.encode("utf-8")).hexdigest()[:16]
+
     def cells(self):
         result = []
         for row in range(self.rows):
@@ -196,16 +209,39 @@ class Grid:
     def overlapping_cells(self, box):
         """All cells with positive overlap, ordered by overlap ratio desc.
 
-        Ties are broken row-major so the result is deterministic.
+        Ties are broken row-major so the result is deterministic.  Only rows
+        and columns that actually intersect the box are scanned: a box that
+        spans half the page costs its own span, not the whole grid.
         """
+        rows, cols = self.overlap_span(box)
         found = []
-        for row in range(self.rows):
-            for col in range(self.cols):
+        for row in rows:
+            for col in cols:
                 ratio = overlap_ratio(box, self.cell_rect(row, col))
                 if ratio > 0.0:
                     found.append((ratio, row, col))
         found.sort(key=lambda item: (-item[0], item[1], item[2]))
         return found
+
+    def overlap_span(self, box):
+        """Row and column indices with a positive overlap area.
+
+        A zero-width/height box never overlaps anything.  Every combination of
+        a returned row and column has positive area, so the candidate count is
+        simply ``len(rows) * len(cols)``.
+        """
+        x1, y1, x2, y2 = box
+        if x2 - x1 <= EPS or y2 - y1 <= EPS:
+            return [], []
+        rows = [row for row in range(self.rows)
+                if min(y2, self.h[row + 1]) - max(y1, self.h[row]) > EPS]
+        cols = [col for col in range(self.cols)
+                if min(x2, self.v[col + 1]) - max(x1, self.v[col]) > EPS]
+        return rows, cols
+
+    def candidate_count(self, box):
+        rows, cols = self.overlap_span(box)
+        return len(rows) * len(cols)
 
     def overlapping_keys(self, box):
         """Sorted coordinate keys of every cell touching the box."""
@@ -230,12 +266,17 @@ def evaluate(grid, boxes, decisions):
 
     Blank-text boxes are pending as well: silently dropping them would let an
     OCR miss slip through the export.  They can be excluded like any other box.
+
+    Candidate cells are summarised by ``candidate_count`` only.  A box may
+    intersect hundreds of cells on a tall page; embedding every entry here
+    would make the job payload grow with the page's total cell count, so the
+    caller fetches the full list for one box on demand (see candidate_cells).
     """
     output = []
     for box in boxes:
         bounds = box_bounds(box)
         text = (box["text"] or "").strip()
-        candidates = grid.overlapping_cells(bounds)
+        candidate_count = grid.candidate_count(bounds)
         item = {
             "box_id": box["id"],
             "box_ref": box["box_ref"],
@@ -250,17 +291,7 @@ def evaluate(grid, boxes, decisions):
             "col": None,
             "column": None,
             "cell_key": "",
-            "candidates": [
-                {
-                    "row": row,
-                    "col": col,
-                    "column": COLUMNS[col],
-                    "ratio": round(ratio, 4),
-                    "key": grid.cell_key(row, col),
-                    "rect": list(grid.cell_rect(row, col)),
-                }
-                for ratio, row, col in candidates
-            ],
+            "candidate_count": candidate_count,
             "decision": None,
             "manual": False,
             "note": "",
@@ -328,12 +359,32 @@ def evaluate(grid, boxes, decisions):
             output.append(item)
             continue
 
-        if candidates:
+        if candidate_count:
             item["note"] = "跨格或出界，请选择一个有面积重叠的格子，或排除"
         else:
             item["note"] = "与任何格子都没有面积重叠，只能排除"
         output.append(item)
     return output
+
+
+def candidate_cells(grid, item):
+    """The overlapping cells of one evaluated box, largest overlap first.
+
+    This is the detail the inspector needs when a pending box is opened: every
+    cell that shares area with the box under the currently saved ruling lines.
+    """
+    bounds = (item["x1"], item["y1"], item["x2"], item["y2"])
+    return [
+        {
+            "row": row,
+            "col": col,
+            "column": COLUMNS[col],
+            "ratio": round(ratio, 4),
+            "key": grid.cell_key(row, col),
+            "rect": list(grid.cell_rect(row, col)),
+        }
+        for ratio, row, col in grid.overlapping_cells(bounds)
+    ]
 
 
 def pending_count(evaluated):

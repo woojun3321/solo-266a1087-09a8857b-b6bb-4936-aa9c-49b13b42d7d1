@@ -92,7 +92,7 @@ def create_app(config=None):
                     "x2": box["x2"], "y2": box["y2"],
                     "status": "pending", "status_label": "待划格线",
                     "row": None, "col": None, "column": None,
-                    "cell_key": "", "candidates": [], "decision": None,
+                    "cell_key": "", "candidate_count": 0, "decision": None,
                     "manual": False, "note": "格线无效，暂不归位",
                 }
                 for box in boxes
@@ -121,7 +121,7 @@ def create_app(config=None):
             "rows": rows,
             "status_counts": status_counts,
             "can_export": grid is not None and pending == 0 and bool(boxes),
-            "cells": grid.cells() if grid is not None else [],
+            "grid_fingerprint": grid.fingerprint if grid is not None else "",
         }
 
     def _invalid_message(h_count, v_count):
@@ -220,6 +220,32 @@ def create_app(config=None):
         horizontal, vertical = _suggest_lines(boxes)
         return jsonify({"ok": True, "horizontal": horizontal, "vertical": vertical})
 
+    @app.get("/api/jobs/<int:job_id>/boxes/<int:box_id>/candidates")
+    def api_box_candidates(job_id, box_id):
+        """Overlapping cells of one box under the saved ruling lines.
+
+        Fetched only when the inspector opens a pending box; the bulk job
+        payload deliberately carries just ``candidate_count`` per box.
+        """
+        state = job_state(job_id)
+        item = next((entry for entry in state["boxes"]
+                     if entry["box_id"] == box_id), None)
+        if item is None:
+            return jsonify({"ok": False, "error": "文字框不存在"}), 404
+        if not state["grid_valid"]:
+            return jsonify({
+                "ok": False,
+                "error": state["invalid"],
+                "details": [],
+            }), 409
+        grid = layout.Grid(state["horizontal"], state["vertical"])
+        return jsonify({
+            "ok": True,
+            "box_id": box_id,
+            "grid_fingerprint": grid.fingerprint,
+            "candidates": layout.candidate_cells(grid, item),
+        })
+
     @app.post("/api/jobs/<int:job_id>/decisions")
     def api_set_decision(job_id):
         load_job_or_404(job_id)
@@ -312,7 +338,7 @@ def _json_state(state):
         "rows": state["rows"],
         "status_counts": state["status_counts"],
         "can_export": state["can_export"],
-        "cells": state["cells"],
+        "grid_fingerprint": state["grid_fingerprint"],
     }
 
 

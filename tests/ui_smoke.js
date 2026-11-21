@@ -73,16 +73,26 @@ function assert(condition, message) {
 
   // Select the pending box and use its inspector to assign it.
   const target = pending[0];
+  assert(!("candidates" in target) && typeof target.candidate_count === "number",
+    "bulk state carries only a candidate count per box");
   const group = svg.querySelector(`g.box[data-box-id="${target.box_id}"]`);
   group.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  const select = doc.getElementById("target-cell");
+  // The candidate list arrives from a per-box request; poll briefly for it.
+  let select = null;
+  for (let attempt = 0; attempt < 40 && !select; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    select = doc.getElementById("target-cell");
+  }
   const assign = doc.getElementById("assign-cell");
   assert(select && assign, "inspector offers overlapping cells");
   const offered = Array.from(select.options).map((option) => option.value);
-  const expected = target.candidates.map((candidate) => candidate.key);
-  assert(JSON.stringify(offered.sort()) === JSON.stringify(expected.sort()),
+  const detail = await fetch(
+    `${base}/api/jobs/${jobId}/boxes/${target.box_id}/candidates`).then((r) => r.json());
+  const expected = detail.candidates.map((candidate) => candidate.key);
+  assert(offered.length === detail.candidates.length,
     "inspector lists exactly the overlapping cells");
+  assert(JSON.stringify(offered.sort()) === JSON.stringify(expected.sort()),
+    "inspector's cell keys match the per-box candidate endpoint");
 
   assign.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await new Promise((resolve) => setTimeout(resolve, 500));
